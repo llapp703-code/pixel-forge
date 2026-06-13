@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PixelForge - 像素風格轉換器</title>
+  <!-- 直接從 CDN 載入 React 與 Babel，免安裝 -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body { margin: 0; background: #0a0a0f; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- 你的主程式碼區塊 -->
+  <script type="text/babel">
+    const { useState, useRef, useCallback, useEffect } = React;
+
+    const PALETTES = {
+      original: null,
+      gameboy: [[15,56,15],[48,98,48],[139,172,15],[155,188,15]],
+      neon: [[255,0,128],[0,255,200],[255,255,0],[180,0,255],[0,128,255],[255,80,0]],
+      cga: [[0,0,0],[85,85,85],[170,170,170],[255,255,255],[0,0,170],[85,85,255],[0,170,0],[85,255,85],[0,170,170],[85,255,255],[170,0,0],[255,85,85],[170,0,170],[255,85,255],[170,85,0],[255,255,85]],
+      sepia: [[20,10,5],[80,50,30],[140,100,60],[200,165,110],[240,220,160],[255,245,200]],
+      ice: [[0,10,30],[0,40,80],[0,100,160],[30,170,230],[150,220,255],[220,245,255]],
+    };
+
+    const PALETTE_LABELS = {
+      original: "原色",
+      gameboy: "Game Boy",
+      neon: "霓虹",
+      cga: "CGA",
+      sepia: "懷舊",
+      ice: "冰藍",
+    };
+
+    function nearestColor(r, g, b, palette) {
+      let best = palette[0], bestD = Infinity;
+      for (const c of palette) {
+        const d = (r - c[0]) ** 2 + (g - c[1]) ** 2 + (b - c[2]) ** 2;
+        if (d < bestD) { bestD = d; best = c; }
+      }
+      return best;
+    }
+
+    function clamp(v) { return Math.max(0, Math.min(255, v | 0)); }
+
+    function pixelate(srcCanvas, pixelSize, numColors, palette, showGrid) {
+      const W = srcCanvas.width, H = srcCanvas.height;
+      const srcCtx = srcCanvas.getContext("2d");
+      const srcData = srcCtx.getImageData(0, 0, W, H).data;
+
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = W; outCanvas.height = H;
+      const outCtx = outCanvas.getContext("2d");
+      const outImg = outCtx.createImageData(W, H);
+      const od = outImg.data;
+
+      const cols = Math.ceil(W / pixelSize);
+      const rows = Math.ceil(H / pixelSize);
+      const step = Math.ceil(256 / Math.max(2, numColors));
+
+      for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < cols; col++) {
+          const x0 = col * pixelSize, y0 = row * pixelSize;
+          const x1 = Math.min(x0 + pixelSize, W), y1 = Math.min(y0 + pixelSize, H);
+
+          let r = 0, g = 0, b = 0, cnt = 0;
+          for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+            const i = (y * W + x) * 4;
+            r += srcData[i]; g += srcData[i+1]; b += srcData[i+2]; cnt++;
+          }
+          r = (r / cnt) | 0; g = (g / cnt) | 0; b = (b / cnt) | 0;
+
+          if (numColors < 32) {
+            r = Math.min(255, Math.round(r / step) * step);
+            g = Math.min(255, Math.round(g / step) * step);
+            b = Math.min(255, Math.round(b / step) * step);
+          }
+
+          if (palette) {
+            const nc = nearestColor(r, g, b, palette);
+            r = nc[0]; g = nc[1]; b = nc[2];
+          }
+
+          for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+            const i = (y * W + x) * 4;
+            od[i] = r; od[i+1] = g; od[i+2] = b; od[i+3] = 255;
+          }
+        }
+      }
+
+      outCtx.putImageData(outImg, 0, 0);
+
+      if (showGrid) {
+        outCtx.strokeStyle = "rgba(0,0,0,0.25)";
+        outCtx.lineWidth = 1;
+        for (let x = 0; x <= W; x += pixelSize) { outCtx.beginPath(); outCtx.moveTo(x, 0); outCtx.lineTo(x, H); outCtx.stroke(); }
+        for (let y = 0; y <= H; y += pixelSize) { outCtx.beginPath(); outCtx.moveTo(0, y); outCtx.lineTo(W, y); outCtx.stroke(); }
+      }
+
+      return { canvas: outCanvas, cols, rows };
+    }
+
+    function PixelForge() {
+      const [sourceImg, setSourceImg] = useState(null);
+      const [outputUrl, setOutputUrl] = useState(null);
+      const [pixelSize, setPixelSize] = useState(8);
+      const [numColors, setNumColors] = useState(16);
+      const [palette, setPalette] = useState("original");
+      const [showGrid, setShowGrid] = useState(false);
+      const [status, setStatus] = useState("等待上傳圖片...");
+      const [converting, setConverting] = useState(false);
+      const [dragOver, setDragOver] = useState(false);
+      const [outputInfo, setOutputInfo] = useState(null);
+      const fileRef = useRef();
+
+      const loadFile = useCallback((file) => {
+        if (!file || !file.type.startsWith("image/")) return;
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const img = new Image();
+          img.onload = () => {
+            setSourceImg({ img, name: file.name, w: img.width, h: img.height });
+            setOutputUrl(null);
+            setOutputInfo(null);
+            setStatus(`✓ 已載入：${file.name} (${img.width}×${img.height})`);
+          };
+          img.src = e.target.result;
+        };
+        reader.readAsDataURL(file);
+      }, []);
+
+      const handleDrop = useCallback((e) => {
+        e.preventDefault();
+        setDragOver(false);
+        loadFile(e.dataTransfer.files[0]);
+      }, [loadFile]);
+
+      const handleConvert = useCallback(async () => {
+        if (!sourceImg) { setStatus("⚠ 請先上傳圖片！"); return; }
+        setConverting(true);
+        setStatus("轉換中...");
+        await new Promise(r => setTimeout(r, 20));
+
+        try {
+          const srcCanvas = document.createElement("canvas");
+          srcCanvas.width = sourceImg.w; srcCanvas.height = sourceImg.h;
+          srcCanvas.getContext("2d").drawImage(sourceImg.img, 0, 0);
+
+          const pal = PALETTES[palette];
+          const { canvas, cols, rows } = pixelate(srcCanvas, pixelSize, numColors, pal, showGrid);
+          const url = canvas.toDataURL("image/png");
+          setOutputUrl(url);
+          setOutputInfo({ w: sourceImg.w, h: sourceImg.h, cols, rows });
+          setStatus(`✓ 完成！ 像素格：${cols}×${rows}`);
+        } catch (err) {
+          setStatus("❌ 轉換失敗：" + err.message);
+        }
+        setConverting(false);
+      }, [sourceImg, pixelSize, numColors, palette, showGrid]);
+
+      const handleDownload = useCallback(() => {
+        if (!outputUrl) return;
+        const a = document.createElement("a");
+        a.href = outputUrl;
+        a.download = "pixel-art.png";
+        a.click();
+      }, [outputUrl]);
+
+      const css = `
+        @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap');
+        *{box-sizing:border-box;margin:0;padding:0;}
+        body{background:#0a0a0f;}
+      `;
+
+      return (
+        <div style={{
+          minHeight: "100vh",
+          background: "#0a0a0f",
+          color: "#e0e0ff",
+          fontFamily: "'VT323', monospace",
+          fontSize: 18,
+          backgroundImage: "linear-gradient(#1a1a2a 1px,transparent 1px),linear-gradient(90deg,#1a1a2a 1px,transparent 1px)",
+          backgroundSize: "40px 40px",
+        }}>
+          <style>{css}</style>
+
+          {/* Header */}
+          <div style={{ textAlign: "center", padding: "32px 20px 16px" }}>
+            <div style={{
+              fontFamily: "'Press Start 2P', monospace",
+              fontSize: "clamp(14px,3.5vw,30px)",
+              color: "#00ffcc",
+              textShadow: "0 0 12px #00ffcc, 4px 4px 0 #ff00aa",
+              letterSpacing: 4,
+              lineHeight: 1.6,
+            }}>
+              PIXEL<span style={{ color: "#ff00aa", textShadow: "0 0 12px #ff00aa, 4px 4px 0 #ffee00" }}>·</span>FORGE
+            </div>
+            <div style={{ color: "#5a5a8a", fontSize: 16, marginTop: 8, letterSpacing: 4 }}>
+              ▸ 圖片像素風格轉換器 ◂
+            </div>
+          </div>
+
+          {/* Main grid */}
+          <div style={{
+            maxWidth: 1100,
+            margin: "0 auto",
+            padding: "0 16px 40px",
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit,minmax(320px,1fr))",
+            gap: 20,
+          }}>
+
+            {/* LEFT: Controls */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {/* Upload panel */}
+              <Panel title="📂 上傳圖片">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={e => loadFile(e.target.files[0])}
+                />
+                <div
+                  onClick={() => fileRef.current.click()}
+                  onDragOver={e => { e.preventDefault(); setDragOver(true); }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={handleDrop}
+                  style={{
+                    border: `2px dashed ${dragOver ? "#00ffcc" : sourceImg ? "#00ffcc" : "#5a5a8a"}`,
+                    padding: "32px 16px",
+                    textAlign: "center",
+                    cursor: "pointer",
+                    background: dragOver ? "rgba(0,255,204,0.08)" : sourceImg ? "rgba(0,255,204,0.04)" : "rgba(0,255,204,0.02)",
+                    transition: "all 0.2s",
+                    boxShadow: dragOver ? "inset 0 0 20px rgba(0,255,204,0.15)" : "none",
+                  }}
+                >
+                  <div style={{ fontSize: 40, marginBottom: 8 }}>{sourceImg ? "✅" : "🖼️"}</div>
+                  {sourceImg ? (
+                    <div style={{ color: "#00ffcc", fontSize: 16 }}>
+                      {sourceImg.name}<br />
+                      <span style={{ color: "#5a5a8a", fontSize: 14 }}>{sourceImg.w}×{sourceImg.h} px</span>
+                    </div>
+                  ) : (
+                    <div style={{ color: "#5a5a8a", fontSize: 16 }}>
+                      點擊選擇圖片<br />或拖曳到這裡
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={() => fileRef.current.click()}
+                  style={btnStyle("#00ffcc", "#000", "#006644")}
+                >
+                  {sourceImg ? "▶ 換張圖片" : "▶ 選擇圖片"}
+                </button>
+              </Panel>
+
+              {/* Settings panel */}
+              <Panel title="⚙ 參數設定">
+                <Label>▸ 像素大小 (PIXEL SIZE)</Label>
+                <SliderRow
+                  value={pixelSize} min={2} max={40}
+                  onChange={v => setPixelSize(v)}
+                />
+
+                <div style={{ marginBottom: 16 }} />
+                <Label>▸ 色彩數量 (COLOR DEPTH)</Label>
+                <SliderRow
+                  value={numColors} min={2} max={32}
+                  onChange={v => setNumColors(v)}
+                />
+
+                <div style={{ marginBottom: 16 }} />
+                <Label>▸ 色彩模式 (PALETTE)</Label>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 16 }}>
+                  {Object.keys(PALETTES).map(key => (
+                    <button
+                      key={key}
+                      onClick={() => setPalette(key)}
+                      style={{
+                        background: palette === key ? "rgba(0,255,204,0.12)" : "#12121a",
+                        border: `2px solid ${palette === key ? "#00ffcc" : "#2a2a40"}`,
+                        color: palette === key ? "#00ffcc" : "#e0e0ff",
+                        fontFamily: "'VT323',monospace",
+                        fontSize: 17,
+                        padding: "7px 10px",
+                        cursor: "pointer",
+                        textAlign: "left",
+                        boxShadow: palette === key ? "0 0 10px rgba(0,255,204,0.25)" : "none",
+                      }}
+                    >
+                      {palette === key ? "▸ " : "  "}{PALETTE_LABELS[key]}
+                    </button>
+                  ))}
+                </div>
+
+                <Toggle
+                  checked={showGrid}
+                  onChange={() => setShowGrid(v => !v)}
+                  label="顯示像素格線"
+                />
+              </Panel>
+
+              {/* Convert button */}
+              <button
+                onClick={handleConvert}
+                disabled={converting || !sourceImg}
+                style={{
+                  ...btnStyle("#00ffcc", "#000", "#006644"),
+                  opacity: converting || !sourceImg ? 0.5 : 1,
+                  cursor: converting || !sourceImg ? "not-allowed" : "pointer",
+                  fontFamily: "'Press Start 2P',monospace",
+                  fontSize: 11,
+                  letterSpacing: 2,
+                  padding: 16,
+                }}
+              >
+                {converting ? "⏳ 轉換中..." : "▶ 開始轉換"}
+              </button>
+
+              {outputUrl && (
+                <button
+                  onClick={handleDownload}
+                  style={{
+                    ...btnStyle("#ff00aa", "#fff", "#660044"),
+                    fontFamily: "'Press Start 2P',monospace",
+                    fontSize: 11,
+                    letterSpacing: 2,
+                    padding: 16,
+                  }}
+                >
+                  ⬇ 下載圖片
+                </button>
+              )}
+
+              {/* Status */}
+              <div style={{
+                background: "#12121a",
+                border: "2px solid #2a2a40",
+                padding: "10px 14px",
+                fontFamily: "'Press Start 2P',monospace",
+                fontSize: 9,
+                color: status.startsWith("✓") ? "#00ffcc" : status.startsWith("⚠") || status.startsWith("❌") ? "#ff00aa" : "#ffee00",
+                letterSpacing: 1,
+                minHeight: 40,
+              }}>
+                {status}
+              </div>
+            </div>
+
+            {/* RIGHT: Preview */}
+            <Panel title="👾 預覽結果" style={{ minHeight: 400 }}>
+              <div style={{
+                background: "#000",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                minHeight: 360,
+                position: "relative",
+                overflow: "hidden",
+              }}>
+                {outputUrl ? (
+                  <img
+                    src={outputUrl}
+                    alt="pixel art output"
+                    style={{
+                      maxWidth: "100%",
+                      maxHeight: 500,
+                      imageRendering: "pixelated",
+                      display: "block",
+                    }}
+                  />
+                ) : sourceImg ? (
+                  <div style={{ color: "#5a5a8a", textAlign: "center", padding: 40 }}>
+                    <div style={{ fontSize: 36, marginBottom: 8 }}>⚡</div>
+                    <div style={{ fontSize: 16 }}>點擊「開始轉換」</div>
+                  </div>
+                ) : (
+                  <div style={{ color: "#5a5a8a", textAlign: "center", padding: 40 }}>
+                    <div style={{ fontSize: 48, marginBottom: 8 }}>👾</div>
+                    <div style={{ fontSize: 16 }}>上傳圖片後<br />結果會顯示在這裡</div>
+                  </div>
+                )}
+              </div>
+              {outputInfo && (
+                <div style={{
+                  background: "#12121a",
+                  borderTop: "2px solid #2a2a40",
+                  padding: "8px 14px",
+                  fontFamily: "'Press Start 2P',monospace",
+                  fontSize: 8,
+                  color: "#5a5a8a",
+                  display: "flex",
+                  justifyContent: "space-between",
+                }}>
+                  <span>SIZE: {outputInfo.w}×{outputInfo.h}</span>
+                  <span>GRID: {outputInfo.cols}×{outputInfo.rows}</span>
+                </div>
+              )}
+            </Panel>
+          </div>
+        </div>
+      );
+    }
+
+    function Panel({ title, children, style }) {
+      return (
+        <div style={{
+          background: "#1a1a26",
+          border: "2px solid #2a2a40",
+          boxShadow: "4px 4px 0 #2a2a40",
+          ...style,
+        }}>
+          <div style={{
+            fontFamily: "'Press Start 2P',monospace",
+            fontSize: 9,
+            padding: "10px 14px",
+            background: "#12121a",
+            borderBottom: "2px solid #2a2a40",
+            color: "#00ffcc",
+            letterSpacing: 2,
+          }}>
+            {title}
+          </div>
+          <div style={{ padding: 16 }}>{children}</div>
+        </div>
+      );
+    }
+
+    function Label({ children }) {
+      return (
+        <div style={{
+          fontFamily: "'Press Start 2P',monospace",
+          fontSize: 8,
+          color: "#00ffcc",
+          letterSpacing: 2,
+          marginBottom: 8,
+        }}>
+          {children}
+        </div>
+      );
+    }
+
+    function SliderRow({ value, min, max, onChange }) {
+      return (
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 4 }}>
+          <input
+            type="range" min={min} max={max} value={value}
+            onChange={e => onChange(Number(e.target.value))}
+            style={{ flex: 1, accentColor: "#00ffcc", cursor: "pointer", height: 6 }}
+          />
+          <span style={{
+            fontFamily: "'Press Start 2P',monospace",
+            fontSize: 10,
+            color: "#ffee00",
+            minWidth: 32,
+            textAlign: "right",
+          }}>
+            {value}
+          </span>
+        </div>
+      );
+    }
+
+    function Toggle({ checked, onChange, label }) {
+      return (
+        <div
+          onClick={onChange}
+          style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer", marginBottom: 8 }}
+        >
+          <div style={{
+            width: 20, height: 20,
+            border: `2px solid ${checked ? "#00ffcc" : "#5a5a8a"}`,
+            background: checked ? "rgba(0,255,204,0.1)" : "#12121a",
+            display: "flex", alignItems: "center", justifyContent: "center",
+            color: "#00ffcc", fontSize: 14,
+            boxShadow: checked ? "0 0 8px rgba(0,255,204,0.3)" : "none",
+            flexShrink: 0,
+          }}>
+            {checked ? "✓" : ""}
+          </div>
+          <span style={{ fontSize: 17 }}>{label}</span>
+        </div>
+      );
+    }
+
+    function btnStyle(bg, text, shadow) {
+      return {
+        display: "block",
+        width: "100%",
+        padding: "14px 16px",
+        background: bg,
+        color: text,
+        border: "none",
+        cursor: "pointer",
+        boxShadow: `4px 4px 0 ${shadow}`,
+        fontFamily: "'VT323',monospace",
+        fontSize: 20,
+        letterSpacing: 2,
+        transition: "transform 0.1s, box-shadow 0.1s",
+      };
+    }
+
+    // 啟動 React App
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<PixelForge />);
+  </script>
+</body>
+</html>
